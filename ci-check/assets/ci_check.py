@@ -232,10 +232,12 @@ def print_base(base, behind, branch):
 @lru_cache(maxsize=None)
 def run_jobs(repo, run):
     """(job id, name, conclusion) of each job in a gha-ci run's latest attempt; [] if unreadable.
-    50 per page: a page of 100 jobs, each listing its steps, can be too big and get an HTTP 502."""
+    50 per page: a page of 100 jobs, each listing its steps, can be too big and get an HTTP 502.
+    Newer runs call each suite through a reusable workflow, whose jobs carry the caller's name
+    ("shell / shard shell 05"): the prefix is dropped so older and newer runs read alike."""
     return [tuple(ln.split("\t")) for ln in gh_lines(
         "--paginate", f"repos/{repo}/actions/runs/{run}/jobs?per_page=50",
-        "--jq", '.jobs[] | [.id, .name, (.conclusion // "")] | @tsv')]
+        "--jq", '.jobs[] | [.id, (.name | sub("^[^/]+ / "; "")), (.conclusion // "")] | @tsv')]
 
 
 def job_log(repo, job, name=""):
@@ -326,6 +328,11 @@ def suite_result(repo, run, suite):
     return r
 
 
+def failed_count(repo, run, suite):
+    """How many cases a gha-ci run's failed shards of one suite report failed, by their verdict lines."""
+    return sum(int(m.group(3)) for _, v in suite_result(repo, run, suite)["shards"] for m in [VERDICT.search(v)] if m)
+
+
 @lru_cache(maxsize=None)
 def tc_commits(repo, run):
     """{testcase repo: commit} a gha-ci run checked out, from its plan job."""
@@ -372,6 +379,27 @@ def outcome(repo, run, suite, case, tc_repo):
     commit = tc_commits(repo, run).get(tc_repo)
     files = tc_files(repo.split("/")[0], tc_repo, commit, case.split("/")[0]) if commit else None
     return "pass" if files and case in files else None
+
+
+@lru_cache(maxsize=None)
+def merged_develop(repo, suite, run, desc, head):
+    """The develop commit a gha-ci run merged the PR head into, read from its status description
+    ("... · merged develop <sha> -- see the run"), or "" for a run that tested the head alone.
+    gh's PR rollup drops status descriptions, so a missing one is read from the head's statuses."""
+    if not desc:
+        desc = next((d for x, _, d in gha_verdicts(repo, head).get(suite, []) if x == run), "")
+    m = re.search(r"merged develop ([0-9a-f]{7,40})", desc)
+    return sh("gh", "api", f"repos/{repo}/commits/{m.group(1)}", "--jq", ".sha") if m else ""
+
+
+def verdict_at_or_before(repo, sha, suite):
+    """(commit, (run, state)) of the newest develop commit at or before `sha` with a verdict for
+    the suite, or None: the nightly lags, so the commit a run merged often has none yet."""
+    for c in gh_lines(f"repos/{repo}/commits?sha={sha}&per_page={DEVELOP_WALK}", "--jq", ".[].sha"):
+        v = verdict(repo, c, suite)
+        if v:
+            return c, v
+    return None
 
 
 def develop_newer(repo, branch, base):
@@ -484,8 +512,18 @@ def gha_triage(repo, pr, head, base, branch, failing):
         # The evidence runs are known from commit statuses alone, so all logs download together.
         same = [(x, st) for x, st, _ in gha_verdicts(repo, head).get(suite, [])
                 if x != run and st in ("success", "failure")][:SAME_BUILD]
-        at_base = verdict(repo, base, suite) if branch == "develop" and base else None
-        newest = next(((c, v) for c in newer for v in [verdict(repo, c, suite)] if v), None)
+        # A run that merged the PR into develop tested that develop, not the PR's own base: compare
+        # there, or at the nearest older commit the lagging nightly has a verdict on.
+        merged = merged_develop(repo, suite, run, desc, head) if branch == "develop" else ""
+        if merged:
+            ref, at_base = verdict_at_or_before(repo, merged, suite) or (merged, None)
+            newer_here = develop_newer(repo, branch, merged)
+            ref_label = ("this run merged it" if ref == merged
+                         else f"nearest verdict at or before {merged[:7]}, which this run merged")
+        else:
+            ref, newer_here, ref_label = base, newer, "the PR's base"
+            at_base = verdict(repo, base, suite) if branch == "develop" and base else None
+        newest = next(((c, v) for c in newer_here for v in [verdict(repo, c, suite)] if v), None)
         read_runs(repo, suite, [run] + [x for x, _ in same] + [v[0] for v in (at_base, newest and newest[1]) if v])
 
         sha, src = gate_info(repo, run)
@@ -503,12 +541,26 @@ def gha_triage(repo, pr, head, base, branch, failing):
             print(f"    ... and {len(r['shards'])-10} more failed shard(s)")
         if not mine:
             # sql_by_cci (gha-ci since 2026-11-06) counts its failures but prints no case lines
-            failed = sum(int(m.group(3)) for _, v in r["shards"] for m in [VERDICT.search(v)] if m)
+            failed = failed_count(repo, run, suite)
             if failed:
                 print(f"  shard가 케이스 {failed}건 실패를 보고했지만 로그에 케이스별 결과가 없다(sql_by_cci는 로그에 찍지 않는다)."
                       " 실패 케이스는 사내 결과 서버에서 볼 것:")
                 for name, _ in r["shards"][:10]:
                     print(f"    {ARTIFACTS}/runs/{run}/{suite}/shard/{name.split()[-1]}/test-results/")
+                # Without case lines only the counts compare: develop's runs of the same suite.
+                dev = [(f"develop {c[:7]} ({what})", v) for c, what, v in
+                       ((ref, ref_label, at_base), (newest[0] if newest else "", "newest with a verdict", newest and newest[1])) if v]
+                if dev:
+                    print("  compared against (counts only):")
+                    for label, v in dev:
+                        print(f"    {label}: run {v[0]}, {suite} {word[v[1]]}, {failed_count(repo, v[0], suite)} case(s) failed")
+                    same_count = [label for label, v in dev if failed_count(repo, v[0], suite) == failed]
+                    print("\n  판단:")
+                    if same_count:
+                        print(f"    실패 건수({failed}건)가 {same_count[0]}의 run과 같다: develop 공통 실패로 보인다."
+                              " 같은 케이스인지는 결과 서버나 run 페이지 Summary의 목록으로 확인할 것.")
+                    else:
+                        print(f"    실패 건수({failed}건)가 develop run과 다르다: 차이 나는 케이스를 결과 서버나 run 페이지 Summary에서 확인할 것.")
             elif r["shards"]:
                 print("  shard가 실패했는데 실패한 케이스가 없다: 케이스 누락·파드 종료 같은 테스트 외 원인이다. 위 verdict 줄과 run 로그를 볼 것.")
                 print(f"  못 돌린 케이스는 PR에 `/run rerun {run}` 코멘트로 다시 돌릴 수 있다.")
@@ -520,13 +572,14 @@ def gha_triage(repo, pr, head, base, branch, failing):
         if branch != "develop":
             print(f"    {branch}: no nightly verdicts (the batch tests develop only)")
         else:
-            print(f"    develop {base[:7]} (the PR's base): "
+            print(f"    develop {ref[:7]} ({ref_label}): "
                   + (f"run {at_base[0]}, {suite} {word[at_base[1]]}" if at_base
-                     else "no verdict (the nightly batch did not cover it)"))
+                     else "no verdict (the nightly batch did not cover it"
+                     + (f" or the {DEVELOP_WALK} commits before it)" if merged else ")")))
             if newest:
                 print(f"    develop {newest[0][:7]} (newest with a verdict): run {newest[1][0]}, {suite} {word[newest[1][1]]}")
-            elif newer:
-                print(f"    develop: no verdict on the {len(newer)} newer commit(s) searched")
+            elif newer_here:
+                print(f"    develop: no verdict on the {len(newer_here)} newer commit(s) searched")
         for x, st in same:
             print(f"    same build {sha[:7]} (this PR): run {x}, {suite} {word[st]}")
 
@@ -565,10 +618,16 @@ def gha_triage(repo, pr, head, base, branch, failing):
             unique = [c for c in unique if c not in hits]
             unknown = [c for c in unknown if c[0] not in hits]
 
-        bs, ns = base[:7], (newest[0][:7] if newest else "")
+        bs, ns = ref[:7], (newest[0][:7] if newest else "")
+        at = (f"PR의 base({bs})" if not merged else f"이 run이 병합한 develop({bs})" if ref == merged
+              else f"이 run이 병합한 develop {merged[:7]} 직전의 판정({bs})")
+        # A merging run picks up newer develop by itself on the next /run all: no branch update needed.
+        rerun_all = ("PR에 `/run all` 코멘트로 다시 돌릴 것: 새 run은 그때의 develop을 병합해 시험하므로 브랜치를 업데이트할 필요는 없다."
+                     if merged else f"base를 {branch} 최신으로 업데이트(merge/rebase)한 뒤 PR에 `/run all` 코멘트로 다시 요청할 것.")
 
         def note(b, n):
-            return " · ".join(([f"base {bs} {KO[b]}"] if b else []) + ([f"develop {ns} {KO[n]}"] if n else []))
+            return " · ".join(([f"{'develop' if merged else 'base'} {bs} {KO[b]}"] if b else [])
+                              + ([f"develop {ns} {KO[n]}"] if n else []))
 
         def where(c):
             runs = ", ".join(f"PR #{p} run {x}" for p, x in c[1][:3]) + (f" 외 {len(c[1]) - 3}건" if len(c[1]) > 3 else "")
@@ -597,20 +656,20 @@ def gha_triage(repo, pr, head, base, branch, failing):
         unsure = [c for c in common if c[2] is None]       # fails at the base, nothing newer to say
         print("\n  판단:")
         if unique:
-            print(f"    {len(unique)}건은 PR의 base({bs})에서 통과하는데 여기서만 실패한다. 이 PR의 변경과 대조해 원인을 확인할 것.")
+            print(f"    {len(unique)}건은 {at}에서 통과하는데 여기서만 실패한다. 이 PR의 변경과 대조해 원인을 확인할 것.")
         if stale:
-            print(f"    {len(stale)}건은 PR의 base({bs})에서도 실패하고 develop {ns}에서는 통과한다: base가 낡아서 생긴 실패다.")
-            hits, total = fixing_commits(repo, base, newest[0], [c[0] for c in stale])
+            print(f"    {len(stale)}건은 {at}에서도 실패하고 develop {ns}에서는 통과한다: 그 사이 develop이 고친 실패다.")
+            hits, total = fixing_commits(repo, ref, newest[0], [c[0] for c in stale])
             for h in hits:
-                print(f"      base 이후 develop에 들어온 관련 커밋: {h}")
+                print(f"      그 사이 develop에 들어온 관련 커밋: {h}")
             if not hits and total:
-                print(f"      base 이후 develop에 들어온 커밋 {total}개 중 하나가 고쳤다 ({bs}..{ns}).")
+                print(f"      그 사이 develop에 들어온 커밋 {total}개 중 하나가 고쳤다 ({bs}..{ns}).")
             print("    `/run rerun`은 같은 SHA의 빌드를 재사용하므로 이 실패를 지우지 못한다.")
-            print(f"    base를 {branch} 최신으로 업데이트(merge/rebase)한 뒤 PR에 `/run all` 코멘트로 다시 요청할 것.")
+            print(f"    {rerun_all}")
         if broken:
             print(f"    {len(broken)}건은 develop 최신({ns})에서도 실패한다: 이 PR 탓이 아니다. 재실행해도 base를 업데이트해도 같은 결과이므로, 해당 TC를 별도 이슈로 다루거나 담당자에게 확인할 것.")
         if unsure:
-            print(f"    {len(unsure)}건은 PR의 base({bs})에서도 실패한다: 이 PR 탓이 아니다. base 이후 develop의 판정이 아직 없어 base 업데이트로 고쳐지는지는 모른다.")
+            print(f"    {len(unsure)}건은 {at}에서도 실패한다: 이 PR 탓이 아니다. 그 뒤 develop의 판정이 아직 없어 최신 develop에서 고쳐졌는지는 모른다.")
         if flaky:
             print(f"    {len(flaky)}건은 동일 빌드에서 통과한 적이 있다: 확정 flaky. PR에 `/run rerun {run}` 코멘트로 다시 돌리면 된다.")
         if elsewhere:
@@ -625,9 +684,9 @@ def gha_triage(repo, pr, head, base, branch, failing):
             print(f"    {len(unknown)}건은 develop과 비교할 근거가 없다: 고유로 단정하지 말 것.")
             later = [c[0] for c in unknown if c[1] == "pass"]
             if later:
-                print(f"    그중 {len(later)}건은 develop {ns}에서 통과한다. base를 {branch} 최신으로 업데이트한 뒤 `/run all`로 확인할 것.")
-                for h in fixing_commits(repo, base, newest[0], later)[0]:
-                    print(f"      base 이후 develop에 들어온 관련 커밋: {h}")
+                print(f"    그중 {len(later)}건은 develop {ns}에서 통과한다. {rerun_all}")
+                for h in fixing_commits(repo, ref, newest[0], later)[0]:
+                    print(f"      그 사이 develop에 들어온 관련 커밋: {h}")
             else:
                 print(f"    같은 빌드로 다시 돌리면(PR에 `/run rerun {run}`) flaky인지는 가릴 수 있다.")
 

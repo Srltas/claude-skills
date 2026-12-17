@@ -23,7 +23,7 @@ A PR's tests report from **one of two systems**; the script reads whichever one 
 | Which PRs (today) | release-branch backports | `develop` and `feature/*` bases (its gate skips other bases) |
 | Started by | every push | a PR comment: `/run all` (or `shell`, `sql`, `medium`), `/run rerun <run-id>` |
 | Failing tests come from | the v1.1 tests API, readable without a token | the logs of the **failed** shards (`shard <suite> NN`): `[NOK]` case lines and a verdict line `assigned N / run N / failed F / skipped S` |
-| Baseline for 공통 | none on develop, which runs only `build` and `build_debug`: **recent runs on other PRs** stand in, an approximation | **develop itself**: the nightly batch runs `dispatch all <sha>` on each new develop commit and posts the same statuses there. Compared at the PR's base and at the newest develop commit with a verdict |
+| Baseline for 공통 | none on develop, which runs only `build` and `build_debug`: **recent runs on other PRs** stand in, an approximation | **develop itself**: the nightly batch runs `dispatch all <sha>` on each new develop commit and posts the same statuses there. Compared at the develop commit the run merged the PR into (or the nearest older one with a verdict), else at the PR's base, and at the newest develop commit with a verdict |
 | Evidence of flaky | the result flipping across those runs, or a pass on an earlier run of the same commit | a pass on another run of the same build. Then, for a case develop does not explain, **other PRs' recent failed runs** that failed it too |
 
 GitHub Actions' other checks (`code-style`, `cppcheck`, `license`, `pr-style`, the TC Merge Gate, ...) are lint, style, or merge gates, not test results.
@@ -31,10 +31,11 @@ GitHub Actions' other checks (`code-style`, `cppcheck`, `license`, `pr-style`, t
 gha-ci details that change the answer:
 
 - A comment-started run's own `headSha` is the develop tip, not the PR head. The tested SHA is in the `gate` job's `resolved:` line, which the script reads.
-- `/run rerun <run-id>` re-runs that run's failures (plus TCs changed since) and **reuses the build of the same SHA**, so it cannot clear a failure caused by a stale base. Only a base update (a new SHA, a new build) followed by `/run all` can.
-- The nightly runs each develop commit once, so a case that fails only now and then can pass there and look 고유. For a case develop does not explain (it passes at the base, or develop has no verdict), the script reads other PRs' failed runs of the last 3 days, at most 40, newest first, and stops once every such case has turned up. A run that failed more than 3 of the suite's shards is left out: that PR broke something, which says nothing about flakiness. A case newer develop passes is not looked up, because PRs on older bases fail it too: that is a stale base, not flakiness.
+- A run merges the PR head into the develop tip of that moment (its `merge` job; the status says `merged develop <sha>`), so it tests that develop, not the PR's own base. The script compares there, or at the nearest older develop commit with a verdict, since the nightly lags. A run whose status lacks `merged develop` tested the head alone and is compared at the PR's base.
+- `/run rerun <run-id>` re-runs that run's failures (plus TCs changed since) and **reuses the build of the same SHA**, so it cannot clear a failure that newer develop fixed. A new `/run all` can, because it merges the newer develop; only a run that does not merge needs a base update first.
+- The nightly runs each develop commit once, so a case that fails only now and then can pass there and look 고유. For a case develop does not explain (it passes at the base, or develop has no verdict), the script reads other PRs' failed runs of the last 3 days, at most 40, newest first, and stops once every such case has turned up. A run that failed more than 3 of the suite's shards is left out: that PR broke something, which says nothing about flakiness. A case newer develop passes is not looked up, because runs from before the fix fail it too: develop fixed it, which is not flakiness.
 - The failure diff exists only in the `collect` job's step summary (the API does not expose it) and in each shard's JUnit XML on the internal artifact server `http://192.168.1.48:30080`. For 고유 cases the script tries that server; when it is unreachable, it prints the link, and the diff is on the run page's Summary.
-- `sql_by_cci` (in gha-ci since 2026-11-06) prints only its shard's verdict line, no case lines. Its failed cases exist only on that server, so the script reports the count and the shard's link.
+- `sql_by_cci` (in gha-ci since 2026-11-06) prints only its shard's verdict line, no case lines. Its failed cases exist only on that server, so the script reports the count and the shard's link, and compares the count with develop's runs at the baseline above: the same count is the only 공통 evidence the logs allow.
 
 Re-running anything needs a token (CircleCI) or a PR comment (gha-ci), which is why this skill only reports.
 
@@ -66,7 +67,7 @@ For each failing test job or suite the script prints:
 | **판정 불가** | no comparison evidence either way |
 | `base: <sha>, <branch> is N commit(s) ahead` | how stale the PR's base is, against the branch the PR targets |
 
-A gha-ci 공통 line also shows what newer develop does. `(base 4f1a68c 실패 · develop 5cd1de8 통과)` means the PR's base fails the case and develop has since fixed it: a stale base. The 판단 then names the develop commit whose issue key matches the TC path (`cbrd_27381` → `[CBRD-27381]`), when there is one.
+A gha-ci 공통 line also shows what newer develop does. `(develop 4f1a68c 실패 · develop 5cd1de8 통과)` means the develop the run tested fails the case and newer develop has fixed it (`base 4f1a68c` instead when the run did not merge). The 판단 then names the develop commit whose issue key matches the TC path (`cbrd_27381` → `[CBRD-27381]`), when there is one.
 
 ## Step 3: Decide
 
@@ -76,7 +77,7 @@ A gha-ci 공통 line also shows what newer develop does. `(base 4f1a68c 실패 �
 | flaky only | intermittent | Re-run: the CircleCI job, or comment `/run rerun <run-id>` for gha-ci |
 | gha-ci flaky 추정 | intermittent, most likely, and not this PR | Comment `/run rerun <run-id>`. If it fails again on the same build, compare it against this PR's change |
 | 공통 that newer develop also fails | project-wide breakage | Re-running changes nothing, and updating the base does not fix it either. Raise the TC separately or ask its owner |
-| gha-ci 공통 that the base fails and newer develop passes | stale base | Update the base, then comment `/run all`. `/run rerun` reuses the same build and cannot fix it |
+| gha-ci 공통 that the tested develop fails and newer develop passes | develop fixed it after the run | Comment `/run all`, which merges the newer develop (a run that did not merge needs a base update first). `/run rerun` reuses the same build and cannot fix it |
 | mixed | several of the above | Handle each group as above |
 | CircleCI: base far behind **and** newer PRs pass the same tests | stale base | Update the base, then re-run |
 
