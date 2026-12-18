@@ -27,6 +27,7 @@ SAMPLE = 5           # comparison builds (other PRs' runs of the same job)
 TIMEOUT = 30
 SAME_BUILD = 3       # gha-ci: other runs of one build read for flakiness, and other PRs' failing runs checked so
 DEVELOP_WALK = 15    # gha-ci: newest develop commits searched for a verdict
+VERDICT_WALK = 100   # gha-ci: develop commits searched back from the one a run merged (a busy day leaves 30+ without a verdict)
 OTHER_DAYS = 3       # gha-ci: how far back other PRs' failed runs are searched for the same case
 OTHER_RUNS = 40      # gha-ci: at most this many of those runs, newest first
 OTHER_SHARDS = 3     # gha-ci: one of those runs that failed more of the suite's shards is broken, not flaky
@@ -398,7 +399,7 @@ def merged_develop(repo, suite, run, desc, head):
 def verdict_at_or_before(repo, sha, suite):
     """(commit, (run, state)) of the newest develop commit at or before `sha` with a verdict for
     the suite, or None: the nightly lags, so the commit a run merged often has none yet."""
-    for c in gh_lines(f"repos/{repo}/commits?sha={sha}&per_page={DEVELOP_WALK}", "--jq", ".[].sha"):
+    for c in gh_lines(f"repos/{repo}/commits?sha={sha}&per_page={VERDICT_WALK}", "--jq", ".[].sha"):
         v = verdict(repo, c, suite)
         if v:
             return c, v
@@ -578,7 +579,7 @@ def gha_triage(repo, pr, head, base, branch, failing):
             print(f"    develop {ref[:7]} ({ref_label}): "
                   + (f"run {at_base[0]}, {suite} {word[at_base[1]]}" if at_base
                      else "no verdict (the nightly batch did not cover it"
-                     + (f" or the {DEVELOP_WALK} commits before it)" if merged else ")")))
+                     + (f" or the {VERDICT_WALK - 1} commits before it)" if merged else ")")))
             if newest:
                 print(f"    develop {newest[0][:7]} (newest with a verdict): run {newest[1][0]}, {suite} {word[newest[1][1]]}")
             elif newer_here:
