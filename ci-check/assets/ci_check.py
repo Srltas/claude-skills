@@ -30,7 +30,8 @@ DEVELOP_WALK = 15    # gha-ci: newest develop commits searched for a verdict
 VERDICT_WALK = 100   # gha-ci: develop commits searched back from the one a run merged (a busy day leaves 30+ without a verdict)
 OTHER_DAYS = 3       # gha-ci: how far back other PRs' failed runs are searched for the same case
 OTHER_RUNS = 40      # gha-ci: at most this many of those runs, newest first
-OTHER_SHARDS = 3     # gha-ci: one of those runs that failed more of the suite's shards is broken, not flaky
+OTHER_EXTRA = 3      # gha-ci: one of those runs that failed more cases than this run did not is broken, not flaky
+OTHER_SHARDS = 10    # gha-ci: one that failed more of the suite's shards is taken as broken unread (dozens of logs)
 ARTIFACTS = "http://192.168.1.48:30080"   # gha-ci's JUnit XML: internal, often unreachable
 
 # A case line in a gha-ci shard's CTP output, sql/medium and shell:
@@ -424,12 +425,14 @@ def fixing_commits(repo, base, fixed, cases):
     return hits, len(rows)
 
 
-def other_pr_failures(repo, pr, suite, cases):
+def other_pr_failures(repo, pr, suite, cases, known):
     """Which of `cases` other PRs' recent failed gha-ci runs failed too: {case: [(PR, run), ...]},
-    then how many runs were read, how many were left out as broken (over OTHER_SHARDS of the
-    suite's shards failed: that PR's own breakage, and dozens of logs), how many GitHub returned
-    no job list for (it sometimes answers "Server Error"), and the cut-off date. Newest first,
-    sixteen runs at a time, stopping once every case has one."""
+    then how many runs were read, how many were left out as broken, how many GitHub returned no
+    job list for (it sometimes answers "Server Error"), and the cut-off date. A run is broken when
+    it failed over OTHER_EXTRA cases outside `known`, this run's failures: that is the PR's own
+    breakage. Its failed shards alone cannot tell, since the cases that fail everywhere fill
+    several; only a run over OTHER_SHARDS is taken as broken unread. Newest first, sixteen runs at
+    a time, stopping once every case has one."""
     since = (datetime.now(timezone.utc) - timedelta(days=OTHER_DAYS)).strftime("%Y-%m-%d")
     runs = [(x, m.group(1)) for x, title in (ln.split("\t", 1) for ln in gh_lines(
                 f"repos/{repo}/actions/workflows/gha-ci.yml/runs?status=failure&created=%3E%3D{since}&per_page=100",
@@ -438,7 +441,10 @@ def other_pr_failures(repo, pr, suite, cases):
 
     def failed_cases(run):
         shards = [n for _, n, concl in run_jobs(repo, run) if n.startswith(f"shard {suite} ") and concl == "failure"]
-        return suite_result(repo, run, suite)["nok"] if len(shards) <= OTHER_SHARDS else None
+        if len(shards) > OTHER_SHARDS:
+            return None
+        nok = suite_result(repo, run, suite)["nok"]
+        return nok if len(nok.keys() - known) <= OTHER_EXTRA else None
 
     hits, read, broken = {}, [], 0
     for i in range(0, len(runs), 16):
@@ -610,9 +616,9 @@ def gha_triage(repo, pr, head, base, branch, failing):
         ask = set(unique) | {c for c, n in unknown if n != "pass"}
         elsewhere = []
         if ask:
-            hits, read, broken, unreadable, since = other_pr_failures(repo, pr, suite, ask)
+            hits, read, broken, unreadable, since = other_pr_failures(repo, pr, suite, ask, set(mine))
             print(f"    other PRs: {read} failed gha-ci run(s) since {since} read, newest first"
-                  + (f"; {broken} left out, over {OTHER_SHARDS} {suite} shards failed (broken, not flaky)" if broken else "")
+                  + (f"; {broken} left out as broken (over {OTHER_EXTRA} {suite} cases failed there that did not here, or over {OTHER_SHARDS} shards)" if broken else "")
                   + (f"; {unreadable} skipped, GitHub returned no job list" if unreadable else ""))
             for case in sorted(hits):
                 tc = r["repo"][case]
