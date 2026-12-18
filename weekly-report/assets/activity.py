@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """What happened to CUBRID Jira issues in a report period, for weekly-report.
 
-    activity.py [--since YYYY-MM-DD] KEY [KEY...]
+    activity.py [--since YYYY-MM-DD] [KEY...]
 
 For each key it prints the issue's state now, the field changes made in the period, how the
 description changed over the period, the comments made in it, and the CUBRID pull requests whose
 title carries the key. The period runs from --since 00:00 local time (default: seven days before
 today) to now.
+
+With no key it first finds the user's work in the period: the Jira issues they changed or commented
+on, their own issues that moved, and the issues named in the titles of the pull requests they
+opened, pushed to, reviewed, or commented on anywhere on GitHub, or in the names of branches they
+pushed with no pull request. It lists those issues (the user's own first) with what the user did,
+the pull requests and pushes with no CUBRID Jira key, and the candidates it left out, then reports
+on each issue as above.
 
 Jira: one REST GET with the changelog per issue, logged in with JIRA_USER / JIRA_PASSWORD from the
 environment or, like jira-fetch's helper, from the downloader's .envrc. https is used directly:
@@ -15,6 +22,7 @@ leaving out the empty TC PRs a bot opens next to an engine PR. Python 3 standard
 """
 import argparse
 import base64
+import collections
 import difflib
 import json
 import os
@@ -23,6 +31,7 @@ import shlex
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -45,6 +54,23 @@ PR_QUERY = """query($q: String!) {
     } }
   }
 }"""
+MINE_QUERY = """query($q: String!) {
+  viewer { login }
+  search(query: $q, type: ISSUE, first: 100) {
+    issueCount
+    nodes { ... on PullRequest {
+      number title body state createdAt mergedAt closedAt headRefName
+      author { login }
+      repository { nameWithOwner }
+      headRepository { nameWithOwner }
+      mergeCommit { oid }
+      commits(last: 50) { nodes { commit { committedDate authors(first: 5) { nodes { user { login } } } } } }
+      reviews(last: 50) { nodes { author { login __typename } submittedAt state } }
+      comments(last: 50) { nodes { author { login __typename } createdAt } }
+    } }
+  }
+}"""
+KEY = re.compile(r"\b([A-Z][A-Z0-9]+)-(\d+)\b")
 
 
 def clip(text, limit=CLIP):
@@ -88,19 +114,229 @@ def jira(base, auth, path):
         return json.load(response)
 
 
+def gh(*args):
+    """(gh's output, None), or (None, why it failed)."""
+    try:
+        out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"gh failed: {e}"
+    if out.returncode:
+        return None, "gh failed: " + (out.stderr.strip().splitlines() or [f"exit {out.returncode}"])[-1]
+    return out.stdout, None
+
+
+def graphql(query, q):
+    """gh's answer to a GraphQL search for q, or why it failed."""
+    out, error = gh("api", "graphql", "-f", f"q={q}", "-f", f"query={query}")
+    return error or json.loads(out)["data"]
+
+
 def pull_requests(key):
     """(the gh user's login, the CUBRID pull requests whose title carries the key), or why they
     could not be read."""
-    try:
-        out = subprocess.run(["gh", "api", "graphql", "-f", f'q=org:CUBRID is:pr in:title "{key}"',
-                              "-f", f"query={PR_QUERY}"], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return f"gh failed: {e}"
-    if out.returncode:
-        return "gh failed: " + (out.stderr.strip().splitlines() or [f"exit {out.returncode}"])[-1]
-    data = json.loads(out.stdout)["data"]
+    data = graphql(PR_QUERY, f'org:CUBRID is:pr in:title "{key}"')
+    if isinstance(data, str):
+        return data
     title = re.compile(rf"\b{re.escape(key)}\b")
     return data["viewer"]["login"], [p for p in data["search"]["nodes"] if p and title.search(p["title"])]
+
+
+def my_pull_requests(since):
+    """(the gh user's login, [(PR, what happened on it in the period)], every PR searched) for the
+    PRs on GitHub they touched, and their own PRs that others reviewed or commented on, or why gh
+    failed. Search dates are UTC days, so the search starts a day early and the times decide."""
+    first = (since - timedelta(days=1)).strftime("%Y-%m-%d")
+    found, me = {}, None
+    for q in (f"is:pr involves:@me updated:>={first}", f"is:pr reviewed-by:@me updated:>={first}"):
+        data = graphql(MINE_QUERY, q)
+        if isinstance(data, str):
+            return data
+        me = data["viewer"]["login"]
+        if data["search"]["issueCount"] > len(data["search"]["nodes"]):
+            print(f"pull requests: only {len(data['search']['nodes'])} of the {data['search']['issueCount']} "
+                  f"found by '{q}' were read")
+        for p in data["search"]["nodes"]:
+            if p:
+                found[p["repository"]["nameWithOwner"], p["number"]] = p
+
+    def by(node, mine):
+        author = node.get("author") or {}
+        return author.get("login") == me if mine else author.get("login") != me and author.get("__typename") != "Bot"
+
+    def tally(what, times):
+        """'comment x2 12/14 to 12/17', or None for no times."""
+        if not times:
+            return None
+        first, last = min(times).strftime("%m/%d"), max(times).strftime("%m/%d")
+        return f"{what}{f' x{len(times)}' if len(times) > 1 else ''} " + (first if first == last else f"{first} to {last}")
+
+    mine = []
+    for p in found.values():
+        did, own = [], (p.get("author") or {}).get("login") == me
+        if own:
+            for stamp, what in ((p["createdAt"], "opened"), (p["mergedAt"], "merged"),
+                                (None if p["mergedAt"] else p["closedAt"], "closed")):
+                if stamp and when(stamp) >= since:
+                    did.append(f"{what} {day(when(stamp))}")
+        reviews = [r for r in p["reviews"]["nodes"] if r["submittedAt"] and when(r["submittedAt"]) >= since]
+        comments = [c for c in p["comments"]["nodes"] if when(c["createdAt"]) >= since]
+        my_reviews = [r for r in reviews if by(r, True)]
+        reviewed = tally("review-thread reply" if own else "review", [when(r["submittedAt"]) for r in my_reviews])
+        if reviewed and not own:
+            state = my_reviews[-1]["state"].lower().replace("_", " ")
+            reviewed += f" ({'last ' if len(my_reviews) > 1 else ''}{state})"
+        tallies = [
+            tally("commit", [when(c["commit"]["committedDate"]) for c in p["commits"]["nodes"]
+                             if when(c["commit"]["committedDate"]) >= since
+                             and me in [(a.get("user") or {}).get("login") for a in c["commit"]["authors"]["nodes"]]]),
+            reviewed,
+            tally("comment", [when(c["createdAt"]) for c in comments if by(c, True)])]
+        if own:
+            tallies += [tally("review by others", [when(r["submittedAt"]) for r in reviews if by(r, False)]),
+                        tally("comment by others", [when(c["createdAt"]) for c in comments if by(c, False)])]
+        did += [t for t in tallies if t]
+        if did:
+            mine.append((p, did))
+    return me, mine, list(found.values())
+
+
+def my_pushes(login, since, prs):
+    """{(repo, branch): [push times]} for the user's pushes in the period that no pull request
+    explains (a push to a PR's branch, or a PR's merge), from GitHub's event feed, or why it could
+    not be read."""
+    out, error = gh("api", "--paginate", f"/users/{login}/events?per_page=100", "--jq",
+                    '.[] | select(.type == "PushEvent") | [.created_at, .repo.name, .payload.ref, .payload.head] | @tsv')
+    if error:
+        return error
+    branches = {((p.get("headRepository") or {}).get("nameWithOwner"), p["headRefName"]) for p in prs}
+    merges = {p["mergeCommit"]["oid"] for p in prs if p.get("mergeCommit")}
+    pushes = collections.defaultdict(list)
+    for line in out.splitlines():
+        stamp, repo, ref, head = line.split("\t")
+        branch = re.sub(r"^refs/heads/", "", ref)
+        if when(stamp) >= since and head not in merges and (repo, branch) not in branches:
+            pushes[repo, branch].append(when(stamp))
+    return pushes
+
+
+def name_of(user):
+    return (user or {}).get("name")
+
+
+def display(user):
+    return (user or {}).get("displayName") or "nobody"
+
+
+def by_key(key):
+    project, number = key.rsplit("-", 1)
+    return project, int(number)
+
+
+def discover(base, auth, since, me):
+    """Print the user's work in the period and return the keys to report, their own issues first."""
+    projects = {p["key"] for p in jira(base, auth, "/rest/api/2/project")}
+    jql = (f'updated >= "{since:%Y-%m-%d %H:%M}" AND '
+           "(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser())")
+    query = urllib.parse.urlencode({"jql": jql, "fields": "assignee,reporter,created,comment",
+                                    "expand": "changelog", "maxResults": 200})
+    issues, left_out = {}, []
+    result = jira(base, auth, "/rest/api/2/search?" + query)
+    if result["total"] > len(result["issues"]):
+        print(f"jira: only {len(result['issues'])} of the {result['total']} issues found were read")
+    for issue in result["issues"]:
+        f = issue["fields"]
+        did, others = collections.Counter(), set()
+        if name_of(f.get("reporter")) == me and when(f["created"]) >= since:
+            did["created"] += 1
+        for h in issue["changelog"]["histories"]:
+            if when(h["created"]) >= since:
+                if name_of(h.get("author")) == me:
+                    did.update(item["field"] for item in h["items"])
+                else:
+                    others.add(display(h.get("author")))
+        for c in (f.get("comment") or {}).get("comments") or []:
+            if when(c["created"]) >= since:
+                if name_of(c.get("author")) == me:
+                    did["comment"] += 1
+                else:
+                    others.add(display(c.get("author")))
+        yours = name_of(f.get("assignee")) == me
+        if did or yours:
+            issues[issue["key"]] = {"yours": yours, "owner": display(f.get("assignee")), "did": did,
+                                    "others": others, "github": []}
+        else:
+            why = "you reported it" if name_of(f.get("reporter")) == me else "watching"
+            left_out.append((issue["key"], why))
+
+    def add(key, what):
+        if key not in issues:
+            try:
+                assignee = jira(base, auth, f"/rest/api/2/issue/{key}?fields=assignee")["fields"].get("assignee")
+            except (urllib.error.URLError, OSError):
+                assignee = None
+            issues[key] = {"yours": name_of(assignee) == me, "owner": display(assignee),
+                           "did": collections.Counter(), "others": set(), "github": []}
+        issues[key]["github"].append(what)
+
+    def keys_in(text):
+        return {m.group() for m in KEY.finditer(text) if m.group(1) in projects}
+
+    found = my_pull_requests(since)
+    if isinstance(found, str):
+        print(f"pull requests: not checked ({found})")
+        found = (None, [], [])
+    login, mine, searched = found
+    outside, no_pr = [], []
+    for p, did in sorted(mine, key=lambda pair: pair[0]["createdAt"]):
+        where = f"{p['repository']['nameWithOwner']}#{p['number']} {p['state'].lower()}"
+        keys = keys_in(p["title"])
+        for key in keys:
+            add(key, f"PR {where} ({', '.join(did)})")
+        if not keys:
+            author = (p.get("author") or {}).get("login")
+            outside.append(f"{where}, by {'you' if author == login else author}: {p['title']}; "
+                           f"in the period: {', '.join(did)}")
+            about = re.sub(r"<!--.*?-->", "", p.get("body") or "", flags=re.S).strip().split("\n\n")[0]
+            if about:
+                outside.append("  about: " + clip(about, 400))
+    pushes = my_pushes(login, since, searched) if login else {}
+    if isinstance(pushes, str):
+        print(f"pushes: not checked ({pushes})")
+        pushes = {}
+    for (repo, branch), times in sorted(pushes.items()):
+        what = (f"{repo} {branch}, pushed {len(times)} time{'s' if len(times) > 1 else ''}"
+                f" {day(min(times))}" + (f" to {day(max(times))}" if len(times) > 1 else ""))
+        keys = keys_in(branch.upper())
+        for key in keys:
+            add(key, "branch " + what + ", no PR")
+        if not keys:
+            no_pr.append(what)
+
+    order = sorted(issues, key=lambda k: (not issues[k]["yours"], by_key(k)))
+    print(f"found {len(order)} issue(s) with your work in the period, your own first:")
+    for key in order:
+        i = issues[key]
+        parts = ["yours" if i["yours"] else f"assignee {i['owner']}"]
+        if i["did"]:
+            parts.append("you: " + ", ".join(f"{field} x{n}" if n > 1 else field for field, n in i["did"].items()))
+        if i["github"]:
+            parts.append("GitHub: " + "; ".join(i["github"]))
+        if not i["did"] and not i["github"]:
+            parts.append("only others: " + (", ".join(sorted(i["others"])) or "no change or comment"))
+        print(f"  {key}: " + " · ".join(parts))
+    if outside:
+        print("pull requests outside CUBRID Jira:")
+        for line in outside:
+            print("  " + line)
+    if no_pr:
+        print("pushes with no PR and no CUBRID key (GitHub's event feed, can lag a few hours):")
+        for line in no_pr:
+            print("  " + line)
+    left_out = [f"{key} ({why})" for key, why in left_out if key not in issues]
+    if left_out:
+        print("left out, nothing of yours in the period: " + ", ".join(left_out))
+    print()
+    return order
 
 
 def change(item, linked):
@@ -214,7 +450,7 @@ def report(base, auth, key, since):
     waiting = [p for p in prs if p not in active and p["state"] == "OPEN"]
     finished = len(prs) - len(active) - len(waiting)
     print("pull requests (CUBRID, key in the title):" + ("" if active or waiting else " none in the period"))
-    for label, group in (("active in the period", active), ("still open from before", waiting)):
+    for label, group in (("opened, merged, or closed in the period", active), ("opened before, still open", waiting)):
         if group:
             print(f"  {label}:")
             for p in group:
@@ -229,19 +465,25 @@ def report(base, auth, key, since):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--since", help="first day of the period, YYYY-MM-DD (default: seven days before today)")
-    parser.add_argument("keys", nargs="+", metavar="KEY")
+    parser.add_argument("keys", nargs="*", metavar="KEY",
+                        help="the issues to report (default: find the ones you worked on in the period)")
     args = parser.parse_args()
     first = date.fromisoformat(args.since) if args.since else date.today() - timedelta(days=7)
     since = datetime.combine(first, datetime.min.time()).astimezone()
     base, auth = credentials()
     try:
-        me = jira(base, auth, "/rest/api/2/myself")["displayName"]
+        me = jira(base, auth, "/rest/api/2/myself")
     except urllib.error.HTTPError as e:
         print(f"error: Jira refused the login (HTTP {e.code})", file=sys.stderr)
         sys.exit(2)
-    print(f"you: {me}")
+    print(f"you: {me['displayName']}")
     print(f"period: {since:%Y-%m-%d %H:%M} to {datetime.now().astimezone():%Y-%m-%d %H:%M} (local time)\n")
-    read = [report(base, auth, key.upper(), since) for key in args.keys]
+    try:
+        keys = [key.upper() for key in args.keys] or discover(base, auth, since, me["name"])
+    except urllib.error.URLError as e:
+        print(f"error: Jira search failed ({e})", file=sys.stderr)
+        sys.exit(2)
+    read = [report(base, auth, key, since) for key in keys]
     sys.exit(0 if all(read) else 1)
 
 
