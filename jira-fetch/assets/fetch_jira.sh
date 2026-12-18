@@ -81,6 +81,10 @@ fi
 JIRA_URL="${JIRA_URL/#http:\/\/jira.cubrid.org/https://jira.cubrid.org}"
 
 echo "· fetching: ${KEYS[*]}  ->  $OUTDIR_ABS" >&2
+# A file older than this marker was left by an earlier fetch: this run did not write it.
+# (`! -ot` rather than `-nt`: bash 3.2 compares whole seconds.)
+started="$(mktemp)"
+trap 'rm -f "$started"' EXIT
 # One unreadable key must not abort the batch: report per-key below instead.
 ( cd "$TOOL_DIR" && uv run jira-to-md-download -o "$OUTDIR_ABS" "${KEYS[@]}" ) || true
 
@@ -88,7 +92,9 @@ echo "--- downloaded ---"
 rc=0
 for k in "${KEYS[@]}"; do
   f="$OUTDIR_ABS/$k.md"
-  if [ -f "$f" ]; then echo "$f"; else echo "(missing: $k)"; rc=1; fi
+  if [ -f "$f" ] && ! [ "$f" -ot "$started" ]; then echo "$f"
+  elif [ -f "$f" ]; then echo "(missing: $k; the $k.md there is from an earlier fetch)"; rc=1
+  else echo "(missing: $k)"; rc=1; fi
 done
 if [ $rc -ne 0 ]; then
   cat >&2 <<'EOF'
