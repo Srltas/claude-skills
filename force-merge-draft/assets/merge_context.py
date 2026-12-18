@@ -7,9 +7,10 @@ The bot answers a "@mhoh3963 강제 머지" comment on an engine PR (its replies
 It merges the TC PRs, then the engine PR, once the engine PR targets develop, has no conflict, is
 approved after its last code change (a develop merge is not one), has no review thread left
 unanswered, its TC PRs that carry changes are approved, and every CI failure is shown to be
-unrelated. This prints those facts and the blockers among them, the TC PRs and submodule moves the
-comment names, the failed checks, and earlier requests with the bot's replies. Read-only: it never
-comments, approves, or merges. Classifying the CI failures is ci-check's ci_check.py.
+unrelated. This prints those facts and the blockers among them, grouped in the order they are
+fixed (STAGES), the TC PRs and submodule moves the comment names, the failed checks, and earlier
+requests with the bot's replies. Read-only: it never comments, approves, or merges. Classifying
+the CI failures is ci-check's ci_check.py.
 """
 import json
 import re
@@ -27,6 +28,9 @@ REQUEST = re.compile(r"강제\s*(머지|merge)|force\s*merge", re.I)
 KST = timezone(timedelta(hours=9))
 OK_STATES = {"SUCCESS", "SKIPPED", "NEUTRAL"}
 PENDING_STATES = {"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"}
+# Blockers in the order they are fixed: a push resets the approval and the CI results, and a new
+# CI run can turn up a failure that needs a push, so approvals come last.
+STAGES = {1: "① PR 상태", 2: "② push가 필요한 것", 3: "③ CI 근거가 모자란 것", 4: "④ push 없이 해결되는 것"}
 
 PR_FIELDS = """
   number url state isDraft baseRefName headRefName headRefOid mergeable reviewDecision
@@ -196,13 +200,13 @@ def main():
     print(f"mergeable: {pr['mergeable']} ({pr['mergeStateStatus']})   reviewDecision: {pr['reviewDecision'] or '-'}")
 
     if pr["state"] != "OPEN":
-        blockers.append(f"PR이 열려 있지 않다({pr['state']}): 요청할 대상이 아니다.")
+        blockers.append((1, f"PR이 열려 있지 않다({pr['state']}): 요청할 대상이 아니다."))
     if pr["isDraft"]:
-        blockers.append("엔진 PR이 Draft다: Ready for review로 바꿀 것.")
+        blockers.append((1, "엔진 PR이 Draft다: Ready for review로 바꿀 것."))
     if pr["baseRefName"] != "develop":
-        blockers.append(f"base가 develop이 아니다({pr['baseRefName']}): 자동 강제 머지 대상이 아니므로 담당자에게 Teams로 물을 것.")
+        blockers.append((1, f"base가 develop이 아니다({pr['baseRefName']}): 자동 강제 머지 대상이 아니므로 담당자에게 Teams로 물을 것."))
     if pr["mergeable"] == "CONFLICTING":
-        blockers.append("develop과 충돌한다: develop을 병합(또는 rebase)해 충돌을 푼 뒤 요청할 것.")
+        blockers.append((2, "develop과 충돌한다: develop을 병합(또는 rebase)해 충돌을 푼 뒤 요청할 것."))
     elif pr["mergeable"] == "UNKNOWN" and pr["state"] == "OPEN":
         notes.append("GitHub가 충돌 여부를 아직 계산 중이다(UNKNOWN): 잠시 뒤 다시 확인할 것.")
 
@@ -225,9 +229,9 @@ def main():
     if not approvals:
         print("  (no approval)")
     if not any(a[3] for a in approvals):
-        blockers.append("마지막 코드 변경 뒤의 승인이 없다: 리뷰어에게 다시 승인을 받을 것(develop 병합은 코드 변경으로 보지 않는다).")
+        blockers.append((4, "마지막 코드 변경 뒤의 승인이 없다: 리뷰어에게 다시 승인을 받을 것(develop 병합은 코드 변경으로 보지 않는다)."))
     for who in changes:
-        blockers.append(f"{who}의 Changes requested가 남아 있다: 해결하고 다시 리뷰를 받을 것.")
+        blockers.append((4, f"{who}의 Changes requested가 남아 있다: 해결하고 다시 리뷰를 받을 것."))
 
     # Review threads
     threads = pr["reviewThreads"]["nodes"]
@@ -243,8 +247,8 @@ def main():
         print(f"  {'answered' if ok else 'UNANSWERED'}  {where}  opened by {login(first)}, last comment by {last_by}")
         print(f"    {text}")
         if not ok:
-            blockers.append(f"답하지 않은 미해결 리뷰 스레드 {where}(마지막 댓글 {last_by}): 답글을 달거나 resolve할 것."
-                            " 봇이 다시 답글을 달면 또 막히므로 resolve가 확실하다.")
+            blockers.append((4, f"답하지 않은 미해결 리뷰 스레드 {where}(마지막 댓글 {last_by}): 답글을 달거나 resolve할 것."
+                                 " 봇이 다시 답글을 달면 또 막히므로 resolve가 확실하다."))
     if pr["reviewThreads"]["totalCount"] > 100:
         notes.append("리뷰 스레드가 100개를 넘어 일부만 봤다.")
 
@@ -275,14 +279,14 @@ def main():
                 print(f"    {f['path']}")
             if t["state"] == "OPEN":
                 if fork:
-                    blockers.append(f"TC PR {name}이 fork({fork})에서 왔다: 봇은 fork TC PR을 머지하지 않고, gha-ci도"
-                                    f" CUBRID/{repo}의 tc/pr-{n} 브랜치만 읽는다. 변경을 그 브랜치로 옮길 것.")
+                    blockers.append((2, f"TC PR {name}이 fork({fork})에서 왔다: 봇은 fork TC PR을 머지하지 않고, gha-ci도"
+                                         f" CUBRID/{repo}의 tc/pr-{n} 브랜치만 읽는다. 변경을 그 브랜치로 옮길 것."))
                 if not fresh:
-                    blockers.append(f"TC PR {name}에 변경이 있는데 마지막 변경 뒤의 승인이 없다: 승인을 받을 것.")
+                    blockers.append((4, f"TC PR {name}에 변경이 있는데 마지막 변경 뒤의 승인이 없다: 승인을 받을 것."))
                 for who in tc_changes:
-                    blockers.append(f"TC PR {name}에 {who}의 Changes requested가 남아 있다.")
+                    blockers.append((4, f"TC PR {name}에 {who}의 Changes requested가 남아 있다."))
                 if t["mergeable"] == "CONFLICTING":
-                    blockers.append(f"TC PR {name}이 base와 충돌한다: TC 브랜치를 고칠 것.")
+                    blockers.append((2, f"TC PR {name}이 base와 충돌한다: TC 브랜치를 고칠 것."))
                 if t["isDraft"]:
                     notes.append(f"TC PR {name}이 draft다: TC 변경을 마쳤으면 Ready for review로 바꿀 것.")
     comments = pr["comments"]["nodes"]
@@ -331,16 +335,16 @@ def main():
                 else "TC gate" if name == "Check TC PRs" else "other")
         print(f"  {state}  {name}  [{kind}]  {url}")
         if kind == "build failed":
-            blockers.append(f"{name}가 실패했다: 빌드가 안 되면 테스트도 없으니 원인부터 고칠 것.")
+            blockers.append((2, f"{name}가 실패했다: 빌드가 안 되면 테스트도 없으니 원인부터 고칠 것."))
         elif kind == "static check":
-            blockers.append(f"정적 검사 {name}가 실패했다: PR이 바꾼 파일만 검사하므로 고치거나, 무관하면 그 이유를 댓글에 적을 것.")
+            blockers.append((2, f"정적 검사 {name}가 실패했다: PR이 바꾼 파일만 검사하므로 고치거나, 무관하면 그 이유를 댓글에 적을 것."))
     for name, (state, url) in sorted(pending.items()):
         print(f"  {state}  {name}  {url}")
-        blockers.append(f"{name}가 아직 끝나지 않았다({state}): 끝난 뒤 요청할 것.")
+        blockers.append((3, f"{name}가 아직 끝나지 않았다({state}): 끝난 뒤 요청할 것."))
     if "Check TC PRs" in failed:
         notes.append("Check TC PRs 실패는 공지상 따로 설명하지 않아도 된다. 단 TC Merge Gate 댓글이 차단을 말하면 그 사유는 풀어야 한다.")
     if not any(k.startswith(("gha-ci: test_", "ci/circleci")) for k in checks):
-        notes.append("head에 CI 테스트 결과가 없다(/run all 전이거나 그 뒤에 push함): 결과를 보고 요청하려면 PR에 `/run all` 코멘트를 먼저 달 것.")
+        blockers.append((3, "head에 CI 테스트 결과가 없다(/run all 전이거나 그 뒤에 push함): PR에 `/run all` 코멘트를 달고 결과를 기다릴 것."))
 
     # Earlier requests and the bot's replies
     reqs = [c for c in comments if f"@{BOT}" in (c.get("body") or "") and REQUEST.search(c["body"]) and login(c) != BOT]
@@ -370,8 +374,12 @@ def main():
         print(f"  {ln[:200]}")
 
     print(f"\n## blockers: {len(blockers)}")
-    for b in blockers:
-        print(f"  - {b}")
+    for stage, title in STAGES.items():
+        group = [b for s, b in blockers if s == stage]
+        if group:
+            print(f"  {title}")
+            for b in group:
+                print(f"    - {b}")
     print(f"\n## notes: {len(notes)}")
     for x in notes:
         print(f"  - {x}")

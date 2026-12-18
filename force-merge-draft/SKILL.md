@@ -33,29 +33,43 @@ The bot (comments by `mhoh3963` that end in `(자동 확인)`) reads requests ev
 - **Timing**: a PR that changes `.github/`, `.circleci/`, or `Jenkinsfile` merges only on weekdays 07-15 KST. A PR that only moves the `cubrid-jdbc`, `cubrid-cci`, or `cubridmanager` pointer skips the automated review.
 - **Void requests**: editing the request comment withdraws it, and a commit pushed after it stops the merge. A new request is always a new comment. Urgent cases go to the bot's owner on Teams.
 
-## Step 1: Pre-check (one call)
+## Step 1: Gather (two calls at once)
+
+Run both scripts every time, in parallel. A blocker one of them finds does not stop the other, so the user learns everything to fix in one pass.
 
 ```bash
 python3 ${CLAUDE_SKILL_DIR}/assets/merge_context.py <PR number or URL>
 ```
 
-Read-only, and it refuses a PR outside `CUBRID/cubrid`. For the engine PR it prints the approvals against the last code change (each approval's review body as `|` lines), the review threads, the TC PRs from `tc/pr-<N>` (files, approval, fork), the TC Merge Gate comment, the changed files and submodule moves, the checks on the head, earlier requests with the bot's replies, and the first lines of the PR body, then `blockers` and `notes`. Needs `gh`, authenticated with read access to `cubrid-testcases-private-ex`.
-
-Then look past the script:
-
-- **Approval bodies**: a condition in one (merge order, a PR to land first) is a blocker until it is met. Check it, e.g. `gh pr view <M> --repo CUBRID/cubrid --json state`.
-- **`candidate on another branch`**: a TC PR that mentions the Jira key but is not on `tc/pr-<N>`. Ask the user whether it belongs to this PR. If it does, the comment links it, and it must still move to `tc/pr-<N>` when it comes from a fork.
-- **An earlier hold**: the new comment must answer each reason in the bot's last reply.
-
-**Blockers come first.** When there is any, list them with the fix the script names, and stop there unless the user wants the draft anyway, to post after fixing. Never write the comment as if a blocker were not there.
-
-## Step 2: Back each CI failure
-
 ```bash
 python3 ${CLAUDE_SKILL_DIR}/../ci-check/assets/ci_check.py <PR number or URL>
 ```
 
-This is ci-check's script; its SKILL.md explains every label. Turn each failing case into a reason the bot accepts:
+- `merge_context.py` is read-only and refuses a PR outside `CUBRID/cubrid`. For the engine PR it prints the approvals against the last code change (each approval's review body as `|` lines), the review threads, the TC PRs from `tc/pr-<N>` (files, approval, fork), the TC Merge Gate comment, the changed files and submodule moves, the checks on the head, earlier requests with the bot's replies, and the first lines of the PR body, then `blockers` grouped by stage (Step 2) and `notes`. Needs `gh`, authenticated with read access to `cubrid-testcases-private-ex`.
+- `ci_check.py` is ci-check's script; its SKILL.md explains every label.
+
+Then look past the scripts:
+
+- **Approval bodies**: a condition in one (merge order, a PR to land first) is a ④ blocker until it is met. Check it, e.g. `gh pr view <M> --repo CUBRID/cubrid --json state`.
+- **`candidate on another branch`**: a TC PR that mentions the Jira key but is not on `tc/pr-<N>`. Ask the user whether it belongs to this PR. If it does and comes from a fork, moving it to `tc/pr-<N>` is a ② blocker.
+- **An earlier hold**: the new comment must answer each reason in the bot's last reply. A reason still open is a blocker of its stage.
+
+## Step 2: Judge in the order of fixing
+
+A push resets the approval (the bot counts only one after the last code change) and the CI results (they belong to the old head), and a new CI run can turn up a failure that needs a push. So blockers are fixed, and reported, in this order:
+
+| Stage | Blockers | Fix |
+|---|---|---|
+| ① PR 상태 | not OPEN, Draft, base not `develop` | settle it first: until then nothing else matters |
+| ② push가 필요한 것 | ci-check's 고유 cases, a failed build or static check, a conflict, a TC PR that conflicts or comes from a fork | fix them all in one push, then comment `/run all` |
+| ③ CI 근거가 모자란 것 | ci-check's 판정 불가 or 판정 없음, a failed shard with no failed case, checks still running, no CI result on the head, a sql_by_cci count that differs from develop's | `/run rerun <run>` (same build), a new `/run all` (it merges the newer develop), or wait; for the count, the case list on the run page's Summary |
+| ④ push 없이 해결되는 것 | no approval after the last code change, Changes requested, unanswered threads, unapproved TC PRs, a condition in an approval | last, once ② and ③ are clear: an approval given before a push is lost |
+
+A thread or a change request whose answer needs a code change moves to ②.
+
+Open the report with one line: `요청 가능`, or `아직 불가` with the stages that have blockers (`아직 불가: ② 1건, ④ 1건`). With a ① blocker, report only ①. Otherwise list every stage that has blockers, in order, each with its fix, and stop. Write the draft only when nothing is left, or when the user asks for it anyway, to post after fixing. Never write the comment as if a blocker were not there.
+
+Every CI failure that is not a blocker needs a reason the bot accepts:
 
 | ci-check says | Reason in the comment | Cite |
 |---|---|---|
@@ -63,18 +77,16 @@ This is ci-check's script; its SKILL.md explains every label. Turn each failing 
 | 공통, newer develop passes | develop 공통 실패 (그 뒤 develop이 고침) | both develop runs, and the fixing commit when ci-check names one |
 | flaky | flaky | the run of the same build that passed |
 | flaky 추정 | 다른 PR run에서도 같은 실패 | every PR and run ci-check lists |
-| sql_by_cci, counts only | develop 공통 실패 | the develop run with the same count |
-| 고유 | none | the PR may have caused it: report it to the user, never call it unrelated |
-| 판정 불가 | none yet | suggest `/run rerun <run>` (same build) or a new `/run all` (it merges the newer develop), then run this skill again |
+| sql_by_cci, same count as develop | develop 공통 실패 | the develop run with the same count |
 
 The bot re-checks every claim against the runs, so:
 
 - Name every run by its link. A claim such as "다른 PR run 6개" with no runs gets the request held.
 - Use runs from the same period as the PR's run. A run older than the case's latest answer change proves nothing.
 - Claim a code/TC mismatch only with the commits on both sides and the run's checkout line (`[checkout] <repo> @ <ref> -> <sha>` in its plan job log).
-- `Check TC PRs` needs no explanation. A static check (`license`, `pr-style`, `code-style`, `cppcheck`, `memory-monitor-check`) looks only at the PR's own files, so it needs a fix, or a reason when it truly is unrelated.
-- When the latest run is not on the PR head, say so: the user comments `/run all` first.
+- `Check TC PRs` needs no explanation. A static check (`license`, `pr-style`, `code-style`, `cppcheck`, `memory-monitor-check`) looks only at the PR's own files: it is a ② blocker unless it truly is unrelated, and then the comment says why.
 - sql_by_cci logs carry no case list, so cite the count. Add the list only if the user supplies it (the run page's Summary).
+- A run re-run with "Re-run failed jobs" keeps its number, and its page and ci-check show the latest attempt: cite it as it is.
 
 ## Step 3: Write the comment
 
