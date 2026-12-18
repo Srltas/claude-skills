@@ -5,15 +5,16 @@
 
 For each key it prints the issue's state now, the field changes made in the period, how the
 description changed over the period, the comments made in it, and the CUBRID pull requests whose
-title carries the key. The period runs from --since 00:00 local time (default: seven days before
+title carries the key. An issue the user reported that someone else owns gets only its state: the
+report gives it one line. The period runs from --since 00:00 local time (default: seven days before
 today) to now.
 
 With no key it first finds the user's work in the period: the Jira issues they changed or commented
-on, their own issues that moved, and the issues named in the titles of the pull requests they
-opened, pushed to, reviewed, or commented on anywhere on GitHub, or in the names of branches they
-pushed with no pull request. It lists those issues (the user's own first) with what the user did,
-the pull requests and pushes with no CUBRID Jira key, and the candidates it left out, then reports
-on each issue as above.
+on, their own issues that moved, the issues they reported that moved, and the issues named in the
+titles of the pull requests they opened, pushed to, reviewed, or commented on anywhere on GitHub,
+or in the names of branches they pushed with no pull request. It lists those issues (their own
+first, the ones they only reported last) with what the user did, the pull requests and pushes with
+no CUBRID Jira key, and the watched issues it left out, then reports on each issue as above.
 
 Jira: one REST GET with the changelog per issue, logged in with JIRA_USER / JIRA_PASSWORD from the
 environment or, like jira-fetch's helper, from the downloader's .envrc. https is used directly:
@@ -261,21 +262,23 @@ def discover(base, auth, since, me):
                 else:
                     others.add(display(c.get("author")))
         yours = name_of(f.get("assignee")) == me
-        if did or yours:
-            issues[issue["key"]] = {"yours": yours, "owner": display(f.get("assignee")), "did": did,
-                                    "others": others, "github": []}
+        reported = name_of(f.get("reporter")) == me and not yours
+        if did or yours or reported:
+            issues[issue["key"]] = {"yours": yours, "reported": reported, "owner": display(f.get("assignee")),
+                                    "did": did, "others": others, "github": []}
         else:
-            why = "you reported it" if name_of(f.get("reporter")) == me else "watching"
-            left_out.append((issue["key"], why))
+            left_out.append(issue["key"])
 
     def add(key, what):
         if key not in issues:
             try:
-                assignee = jira(base, auth, f"/rest/api/2/issue/{key}?fields=assignee")["fields"].get("assignee")
+                f = jira(base, auth, f"/rest/api/2/issue/{key}?fields=assignee,reporter")["fields"]
             except (urllib.error.URLError, OSError):
-                assignee = None
-            issues[key] = {"yours": name_of(assignee) == me, "owner": display(assignee),
-                           "did": collections.Counter(), "others": set(), "github": []}
+                f = {}
+            yours = name_of(f.get("assignee")) == me
+            issues[key] = {"yours": yours, "reported": name_of(f.get("reporter")) == me and not yours,
+                           "owner": display(f.get("assignee")), "did": collections.Counter(), "others": set(),
+                           "github": []}
         issues[key]["github"].append(what)
 
     def keys_in(text):
@@ -312,10 +315,14 @@ def discover(base, auth, since, me):
         if not keys:
             no_pr.append(what)
 
-    order = sorted(issues, key=lambda k: (not issues[k]["yours"], by_key(k)))
-    print(f"found {len(order)} issue(s) with your work in the period, your own first:")
+    order = sorted(issues, key=lambda k: (0 if issues[k]["yours"] else 2 if issues[k]["reported"] else 1, by_key(k)))
+    print(f"found {len(order)} issue(s): yours, then others' with your part, then the ones you reported "
+          f"that others own (line only):")
     for key in order:
         i = issues[key]
+        if i["reported"]:
+            print(f"  {key}: reported by you, assignee {i['owner']} · line only")
+            continue
         parts = ["yours" if i["yours"] else f"assignee {i['owner']}"]
         if i["did"]:
             parts.append("you: " + ", ".join(f"{field} x{n}" if n > 1 else field for field, n in i["did"].items()))
@@ -325,16 +332,16 @@ def discover(base, auth, since, me):
             parts.append("only others: " + (", ".join(sorted(i["others"])) or "no change or comment"))
         print(f"  {key}: " + " · ".join(parts))
     if outside:
-        print("pull requests outside CUBRID Jira:")
+        print("pull requests outside CUBRID Jira (line only):")
         for line in outside:
             print("  " + line)
     if no_pr:
         print("pushes with no PR and no CUBRID key (GitHub's event feed, can lag a few hours):")
         for line in no_pr:
             print("  " + line)
-    left_out = [f"{key} ({why})" for key, why in left_out if key not in issues]
+    left_out = [key for key in left_out if key not in issues]
     if left_out:
-        print("left out, nothing of yours in the period: " + ", ".join(left_out))
+        print("left out, only watched with nothing of yours in the period: " + ", ".join(left_out))
     print()
     return order
 
@@ -377,7 +384,7 @@ def pr_line(p, me):
     return ", ".join(parts) + ": " + p["title"]
 
 
-def report(base, auth, key, since):
+def report(base, auth, key, since, me):
     try:
         issue = jira(base, auth, f"/rest/api/2/issue/{key}?expand=changelog")
     except urllib.error.HTTPError as e:
@@ -396,6 +403,9 @@ def report(base, auth, key, since):
     if f.get("fixVersions"):
         now.append("fix " + ", ".join(v["name"] for v in f["fixVersions"]))
     print("now: " + ", ".join(now))
+    if name_of(f.get("reporter")) == me and name_of(f.get("assignee")) != me:
+        print("line only: you reported it and someone else owns it\n")
+        return True
 
     linked = {i["key"]: i["fields"]["summary"] for link in f.get("issuelinks") or []
               for i in [link.get("inwardIssue") or link.get("outwardIssue")] if i}
@@ -483,7 +493,7 @@ def main():
     except urllib.error.URLError as e:
         print(f"error: Jira search failed ({e})", file=sys.stderr)
         sys.exit(2)
-    read = [report(base, auth, key, since) for key in keys]
+    read = [report(base, auth, key, since, me["name"]) for key in keys]
     sys.exit(0 if all(read) else 1)
 
 

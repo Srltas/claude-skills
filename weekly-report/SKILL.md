@@ -37,7 +37,7 @@ python3 ${CLAUDE_SKILL_DIR}/assets/activity.py --since 2026-12-11 APIS-1111 TOOL
 ```
 
 - `fetch_jira.sh` writes `./jira/<KEY>.md`: the title as `# heading`, the description, then `## Comments` with one `### <author> · <time>` heading per comment. Fetch every key each time, even one whose `.md` exists: an older file lacks the period's comments. A key it lists as `(missing: ...)` was not read this time; never fall back to an older file.
-- `activity.py` prints `you:` (the user's Jira name) and the period, then per issue: its state now, the field changes in the period (a new link with the linked issue's title), the description's diff from the period start (Jira markup, capped; none for an issue filed in the period), which comments fall in the period, and the CUBRID pull requests whose title carries the key, split into those opened, merged, or closed in the period and those opened before and still open, each `by you`, `by <login> (<GitHub name>)`, or `by bot <login>` (the empty TC PRs a bot opens are left out).
+- `activity.py` prints `you:` (the user's Jira name) and the period, then per issue: its state now, the field changes in the period (a new link with the linked issue's title), the description's diff from the period start (Jira markup, capped; none for an issue filed in the period), which comments fall in the period, and the CUBRID pull requests whose title carries the key, split into those opened, merged, or closed in the period and those opened before and still open, each `by you`, `by <login> (<GitHub name>)`, or `by bot <login>` (the empty TC PRs a bot opens are left out). An issue the user reported that someone else owns stops after its state with `line only`.
 
 **Auto mode** (no keys): run the script alone first, then `fetch_jira.sh` with the keys it found, in its order:
 
@@ -47,10 +47,10 @@ python3 ${CLAUDE_SKILL_DIR}/assets/activity.py --since 2026-12-11
 
 Before the per-issue part it prints these lists:
 
-- `found`: the issues with the user's part in the period, their own issues first. Per issue: the fields they changed and their comments (`you:`, dated in the per-issue part), and on GitHub, dated, the PRs whose title names the issue that they opened, pushed to, reviewed (with the verdict), or commented on, or a branch named after it that they pushed with no PR. Their own issues and PRs that only others moved are in too (`only others`, `by others`).
-- `pull requests outside CUBRID Jira`: PRs whose title names no CUBRID issue, such as Hibernate upstream, each with `about:`, the first paragraph of its body.
+- `found`: their own issues first, then others' issues they worked on, then the issues they reported that someone else owns (`line only`, listed whenever they moved). Per issue: the fields they changed and their comments (`you:`, dated in the per-issue part), and on GitHub, dated, the PRs whose title names the issue that they opened, pushed to, reviewed (with the verdict), or commented on, or a branch named after it that they pushed with no PR. Their own issues and PRs that only others moved are in too (`only others`, `by others`).
+- `pull requests outside CUBRID Jira (line only)`: PRs whose title names no CUBRID issue, such as Hibernate upstream, each with `about:`, the first paragraph of its body.
 - `pushes with no PR and no CUBRID key`, such as a fork's branch. GitHub's event feed can lag a few hours, so the last pushes may be missing.
-- `left out`: candidates with nothing of the user's in the period (issues they only watch, or reported while others did the work).
+- `left out`: issues the user only watches, with nothing of theirs in the period.
 
 ## Step 3: Write the line (what the issue is)
 
@@ -68,6 +68,7 @@ TOOLS-4888 CMT 단위 테스트 라이브러리 Java 8 지원 버전으로 업�
 - **Never list** the description's steps, checklists, sub-items, or affected files. Those belong in the issue, not the report line.
 - **Do not just copy the title.** Titles are often vague (`[JDBC] PROTOCOL 호환성 제거 관련`): use the description to make the line concrete. If the title is already specific and complete, reusing its substance is fine.
 - Drop the `[AREA]` bracket from the title; the key already identifies the area.
+- **Work outside CUBRID Jira** (auto mode): one line per issue key in the PR titles (`HHH-21457 ...`), or per PR (`<repo>#<n> ...`) when there is none, written from the title and `about:`. For CUBRID work done upstream, say what it changes for CUBRID. A push with no PR gets no line: nothing says what it was for.
 
 ## Step 4: Write the bullets (what the period brought)
 
@@ -82,7 +83,7 @@ When nothing happened in the period: one bullet, `변경 없음`, followed by wh
 
 **Someone else's issue** (auto mode lists its assignee): write only the user's part, such as the review (with its verdict), the TC fix, or the answer, dated from the `found` list, and what came of it. The owner's own progress stays out.
 
-**Work outside CUBRID Jira** (auto mode): one line per issue key in the PR titles (`HHH-21457 ...`), or per PR (`<repo>#<n> ...`) when there is none, written from the title and `about:` the way Step 3 says. For CUBRID work done upstream, say what it changes for CUBRID. The bullets come from the listed events (업스트림 PR 생성, 머지, 코멘트, 리뷰 답변). For an open PR, the latest dated event says who owes the next step: the user's means it waits on review (리뷰 대기), a review or comment by others means 대응 필요; on a same-day tie, claim neither. A push with no PR gets no line: nothing says what it was for.
+**Line only**: an issue the user reported that someone else owns (`line only` in the script's output, with keys or without) and work outside CUBRID Jira get the line and no bullets, even when the user worked on them in the period.
 
 For the period 2026-12-11 to 2026-12-18 (the form only: these facts are that week's and go stale, so never reuse them):
 
@@ -107,9 +108,9 @@ APIS-1154 JDBC 미지원 메서드의 규격 기본값 반환과 잘못된 인�
 The period first, then the two blocks, each under its label and in a `text` code block so it copies cleanly:
 
 1. `기간: 2026-12-11 ~ 2026-12-18`
-2. `한 줄 요약`, then the lines alone, nothing interleaved, for the sheet's one-line cells.
-3. `보고 항목`, then each line with its bullets.
-4. Auto mode only: `Jira 밖의 작업`, then those lines with their bullets (they stay out of `한 줄 요약`). After the block, one line `제외: <KEY> (<이유>), ...` with the left-out candidates, and, when the script listed any, one line `PR 없는 push: <repo> <branch> (<N>회), ...`, so the user can ask for any of them.
+2. `한 줄 요약`, then the lines alone, nothing interleaved, for the sheet's one-line cells: the Jira issues in the script's order, then (auto mode) the work outside CUBRID Jira.
+3. `보고 항목`, then the same lines in the same order, each with its bullets; a line-only item stands alone.
+4. Auto mode only: after the blocks, one line `제외 (지켜보기만 함): <KEY>, ...` with the left-out issues, and, when the script listed any, one line `PR 없는 push: <repo> <branch> (<N>회), ...`, so the user can ask for any of them.
 
 Then, if any key could not be read, list those separately with the reason and what would unblock them:
 
