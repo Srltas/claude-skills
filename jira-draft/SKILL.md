@@ -37,12 +37,14 @@ Description
 처음 보는 사람도 이해할 수 있게 문제 상황을 합니다체 문장으로 이어서 설명 (한두 문단)
 
 Test Build
-- 빌드/버전/브랜치 (예: 11.3 latest, commit abc123)
+- 첨부한 재현 파일로 확인한 빌드와 클라이언트 (최신 Nightly 포함, 예: 11.4.6.1963-0e7d3c1 csql, JDBC 11.3.1.0050)
+- (있으면) 재현 파일 없이 실패만 확인한 빌드 (CI 등)
 
 Repro
-- 재현 절차 1
-    실행할 SQL이나 명령
-- 재현 절차 2
+- 첨부한 재현 파일과 실행 명령
+    csql -u dba <db_name> -i <파일>.sql
+- 파일의 핵심 질의
+    핵심 SQL
 
 Expected Result
 - 기대 동작
@@ -53,6 +55,26 @@ Actual Result
 Additional Information
 - (선택) 로그, 환경, 참고 링크
 ```
+
+#### Repro files and Test Build
+
+A developer or QA engineer should reproduce the bug by running a file, not by copying statements out of the issue, so a bug draft comes with repro files run on every build it names.
+
+- **Files**: an `.sql` file for csql, a single-file Java program when JDBC is involved, and a shell script only for what neither can do (a server restart, a utility). Each file creates and drops its own objects and numbers its cases; the Java one prints `FAIL` for a wrong result and exits 1. They run on Linux too: ASCII with LF line endings, no local paths, Java 8 compatible.
+- **Where**: `./jira/<short-name>-repro/` (jira-fetch's `./jira`), unless the user names another place. Not the session scratchpad, which is cleared.
+- **Run each file on every build Test Build lists, the newest Nightly included.** A released build is the latest patch of its branch, `cubrid/cubrid:<ver>`: compare a local image's digest with `docker buildx imagetools inspect cubrid/cubrid:<ver>` first, since a stale image hides fixes. The Nightly is `ghcr.io/srltas/cubrid-nightly`, whose local tags lag: pull the newest version's build tag, which `gh api "/users/Srltas/packages/container/cubrid-nightly/versions?per_page=1" --jq '.[0].metadata.container.tags'` prints. Every image has the database `cubdb` and the user `dba` with no password:
+
+  ```bash
+  docker run --rm -d --name repro -p 33100:33000 <image>
+  docker cp <file>.sql repro:/tmp/ && docker exec -u cubrid repro csql -u dba cubdb -i /tmp/<file>.sql
+  docker cp -L repro:/home/cubrid/CUBRID/jdbc/cubrid_jdbc.jar .
+  java -cp cubrid_jdbc.jar <Name>.java jdbc:cubrid:localhost:33100:cubdb:::
+  docker rm -fv repro
+  ```
+
+  csql keeps going after a failing statement, so one run shows every case. The jar is a link to the versioned driver file, hence `-L`; that file's name (`docker exec repro ls -l /home/cubrid/CUBRID/jdbc`) gives the driver version for Test Build. On Java 8, `javac <Name>.java` first, then `java -cp cubrid_jdbc.jar:. <Name> <url>`. Remove an image pulled only for this run (`docker rmi`).
+- **Test Build** lists the builds the files ran on, each with its client (csql, or JDBC and the driver version). Builds where the failure was only seen elsewhere (CI, another report) go in a separate bullet.
+- **Repro** gives each file's run command on its own indented line, written for the reader's server (`<db_name>`, broker port 33000, not this container's), and keeps the core statements inline, so the issue reads without the attachments.
 
 ### task
 
@@ -105,4 +127,4 @@ For a new issue (not a redraft of an existing one), run the **jira-dup-check** s
 
 ## Step 5: Output
 
-Print the title and the body as two copy-paste `text` blocks, labelled 제목 and 본문, since each goes into its own JIRA field. Do not post to JIRA: tell the user to paste them into a new CUBRID JIRA issue.
+Print the title and the body as two copy-paste `text` blocks, labelled 제목 and 본문, since each goes into its own JIRA field. For a bug, list the repro files' full paths after the body, to attach to the issue. Do not post to JIRA: tell the user to paste them into a new CUBRID JIRA issue.
