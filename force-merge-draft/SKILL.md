@@ -76,12 +76,13 @@ Every CI failure that is not a blocker needs a reason the bot accepts:
 | 공통 | develop 공통 실패 | the develop run ci-check compared against: the develop the run merged, or the nearest older commit with a verdict |
 | 공통, newer develop passes | develop 공통 실패 (그 뒤 develop이 고침) | both develop runs, and the fixing commit when ci-check names one |
 | flaky | flaky | the run of the same build that passed |
-| flaky 추정 | 다른 PR run에서도 같은 실패 | every PR and run ci-check lists |
+| flaky 추정 | 다른 PR run에서도 같은 실패 | every run ci-check lists |
 | sql_by_cci, same count as develop | develop 공통 실패 | the develop run with the same count |
 
 The bot re-checks every claim against the runs, so:
 
 - Name every run by its link. A claim such as "다른 PR run 6개" with no runs gets the request held.
+- Never write another PR's number (`#N`) or its link: GitHub records the mention on that PR's timeline. The run link is the evidence, and the run page names its PR.
 - Use runs from the same period as the PR's run. A run older than the case's latest answer change proves nothing.
 - Claim a code/TC mismatch only with the commits on both sides and the run's checkout line (`[checkout] <repo> @ <ref> -> <sha>` in its plan job log).
 - `Check TC PRs` needs no explanation. A static check (`license`, `pr-style`, `code-style`, `cppcheck`, `memory-monitor-check`) looks only at the PR's own files: it is a ② blocker unless it truly is unrelated, and then the comment says why.
@@ -103,18 +104,18 @@ Korean, 합니다체. The layout of a request the bot merged on the first try:
 **gha-ci: test_<suite> (<N>건): <모든 케이스의 공통 이유, 있을 때만>**
 - `<케이스 경로>`: <무관한 이유>. <근거 run 링크>
 
-TC PR: <TC PR별 링크와 상태>
+TC PR: `tc/pr-<N>`의 <저장소별 TC PR 상태>
 ```
 
 - The first line is exactly `@mhoh3963 강제 머지 요청`.
 - The develop run line names the commit ci-check compared against. When that is the nearest older verdict rather than the merged commit itself, say so: `이 run이 병합한 develop <merged> 직전에 판정이 있는 <ref>의 run`.
-- The summary sentence: for a submodule bump, `<submodule> 서브모듈 포인터만 바꾸는 PR입니다(<old> → <new>, <upstream PR>).` with the SHAs in backticks, from the script's submodule moves and the PR body; otherwise one plain sentence from the title and the diff.
+- The summary sentence: for a submodule bump, `<submodule> 서브모듈 포인터만 바꾸는 PR입니다(<old> → <new>, <Jira key>).` with the SHAs in backticks, from the script's submodule moves and the commit list in the PR body; otherwise one plain sentence from the title and the diff.
 - One section per failing suite. When all its cases share a reason, put it in the heading. More than ten cases go in `<details><summary>N건 목록</summary>`.
 - Cases by the full path ci-check prints, runs by full link.
-- TC PRs: `변경 파일이 없습니다` for empty ones; for one with changes, what it adds and that it is approved.
+- TC PRs by their branch, not their number: `변경 파일이 없습니다` for empty ones; for one with changes, its repository, what it adds, and that it is approved.
 - No CI failure: replace the CI part with `CI는 모두 통과했습니다.`
 - After a hold: open with how each reason was resolved.
-- **Merge order**: only when a review or the user names one with another engine PR.
+- **Merge order**: only when a review or the user names one with another engine PR. That PR is the only one the comment names by number.
 - **Commit message**: only with `--msg` or when the user asks. Use the squash format on develop, under `커밋 메시지:` in a code block:
 
   ```text
