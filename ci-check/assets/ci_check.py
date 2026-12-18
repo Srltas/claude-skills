@@ -335,10 +335,13 @@ def failed_count(repo, run, suite):
 
 @lru_cache(maxsize=None)
 def tc_commits(repo, run):
-    """{testcase repo: commit} a gha-ci run checked out, from its plan job."""
+    """{testcase repo: commit} a gha-ci run checked out, from its plan job. The ref can hold
+    spaces: the nightly batch writes `[checkout] <repo> @ pin <engine sha> follow -> <commit>`.
+    A PR run's last line merges its TC branch with that (`@ <branch> <sha> + pin ...`) into a
+    commit that is never pushed, so the branch's own line before it stands in."""
     for job, name, _ in run_jobs(repo, run):
         if name == "plan":
-            return dict(re.findall(r"\[checkout\] (\S+) @ \S+ -> ([0-9a-f]{40})", job_log(repo, job) or ""))
+            return dict(re.findall(r"\[checkout\] (\S+) @ [^+\n]+? -> ([0-9a-f]{40})", job_log(repo, job) or ""))
     return {}
 
 
