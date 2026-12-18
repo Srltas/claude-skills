@@ -13,8 +13,9 @@ A PR's tests report from one of two systems, and a green PR costs nothing on eit
   start. Its nightly batch tests every develop commit (`dispatch all <sha>`) and posts the same
   statuses there, so each failing case is checked against develop itself: at the PR's base and
   at the newest develop commit with a verdict. That nightly runs each commit once, so a case that
-  fails now and then can pass there: a case develop does not explain is then looked up in other
-  PRs' recent failed runs. Only failed shards' logs are read.
+  fails now and then can pass there: a case develop does not explain is then looked up in the
+  other runs of the same nightly batch, then in other PRs' recent failed runs. Only failed
+  shards' logs are read.
 """
 import json, re, subprocess, sys
 import xml.etree.ElementTree as ET
@@ -28,6 +29,7 @@ TIMEOUT = 30
 SAME_BUILD = 3       # gha-ci: other runs of one build read for flakiness, and other PRs' failing runs checked so
 DEVELOP_WALK = 15    # gha-ci: newest develop commits searched for a verdict
 VERDICT_WALK = 100   # gha-ci: develop commits searched back from the one a run merged (a busy day leaves 30+ without a verdict)
+BATCH_SPAN = 5       # gha-ci: minutes around a develop run searched for the rest of its nightly batch (20 dispatches take ~30 s)
 OTHER_DAYS = 3       # gha-ci: how far back other PRs' failed runs are searched for the same case
 OTHER_RUNS = 40      # gha-ci: at most this many of those runs, newest first
 OTHER_EXTRA = 3      # gha-ci: one of those runs that failed more cases than this run did not is broken, not flaky
@@ -476,6 +478,38 @@ def same_build_flip(repo, suite, run, case, tc):
 
 
 @lru_cache(maxsize=None)
+def nightly_batch(repo, run):
+    """[(run, sha)] of the develop runs the nightly batch dispatched together with `run`, newest
+    commit first, or [] when `run` is not a nightly run. The batch walks develop's first parents
+    from the tip and dispatches one `dispatch <suite> <sha>` run per commit in that order within
+    a minute, so creation order is commit order. Runs for a PR are titled `PR #N · ...`, even one
+    dispatched on a develop commit, whose statuses then land on that commit too."""
+    created = sh("gh", "api", f"repos/{repo}/actions/runs/{run}", "--jq", ".created_at")
+    if not created:
+        return []
+    t = datetime.fromisoformat(created.replace("Z", "+00:00"))
+    lo, hi = ((t + d * timedelta(minutes=BATCH_SPAN)).strftime("%Y-%m-%dT%H:%M:%SZ") for d in (-1, 1))
+    rows = gh_lines("--paginate", f"repos/{repo}/actions/workflows/gha-ci.yml/runs?event=workflow_dispatch"
+                    f"&created={lo}..{hi}&per_page=100",
+                    "--jq", ".workflow_runs[] | [.created_at, .id, .display_title] | @tsv")
+    runs = sorted((at, int(x), m.group(1)) for at, x, title in (ln.split("\t", 2) for ln in rows)
+                  for m in [re.match(r"dispatch \S+ ([0-9a-f]{40})$", title)] if m)
+    batch = [(str(x), sha) for _, x, sha in runs]
+    return batch if any(x == run for x, _ in batch) else []
+
+
+def develop_flip(repo, suite, batch, case, tc):
+    """(failed [(run, sha)], passed (run, sha)) when two runs of a nightly batch failed `case` with
+    one that passed it between them in commit order, else None. A single change to develop (a fix,
+    or a regression and its fix) leaves one unbroken stretch of failures; two stretches mean the
+    case fails now and then on develop without this PR."""
+    fails = [i for i, (x, _) in enumerate(batch) if case in suite_result(repo, x, suite)["nok"]]
+    passed = next((batch[i] for i in range(fails[0] + 1, fails[-1]) if i not in fails
+                   and outcome(repo, batch[i][0], suite, case, tc) == "pass"), None) if len(fails) > 1 else None
+    return ([batch[i] for i in fails], passed) if passed else None
+
+
+@lru_cache(maxsize=None)
 def artifacts_reachable():
     return sh("curl", "-s", "-o", "/dev/null", "-m", "3", "-w", "%{http_code}", ARTIFACTS + "/")[:1] in ("2", "3")
 
@@ -611,10 +645,28 @@ def gha_triage(repo, pr, head, base, branch, failing):
                 unknown.append((case, n))
 
         # The nightly runs each develop commit once, so a case that fails now and then can pass
-        # there and look like this PR's. Other PRs' recent runs catch it. A case newer develop
-        # passes is left alone: other PRs on old bases fail it too, and that is a stale base.
+        # there and look like this PR's. The rest of that run's nightly batch catches it, then
+        # other PRs' recent runs. A case newer develop passes is left alone: other PRs on old
+        # bases fail it too, and that is a stale base.
         ask = set(unique) | {c for c, n in unknown if n != "pass"}
-        elsewhere = []
+        dev_flaky, elsewhere = [], []
+        anchor = ref if at_base else newest[0] if newest else ""
+        if ask and anchor:
+            # A develop commit's newest verdict can come from a PR's run dispatched on it.
+            batch = next((b for x, st, _ in gha_verdicts(repo, anchor).get(suite, []) if st in ("success", "failure")
+                          for b in [nightly_batch(repo, x)] if b), [])
+            read_runs(repo, suite, [x for x, _ in batch])
+            print(f"    develop nightly batch that tested {anchor[:7]}: "
+                  + (f"{len(batch)} run(s) read, develop {batch[-1][1][:7]}..{batch[0][1][:7]}" if batch
+                     else "none (no nightly run among its verdicts)"))
+            for case in sorted(ask):
+                hit = develop_flip(repo, suite, batch, case, r["repo"][case])
+                if hit:
+                    dev_flaky.append((case,) + hit)
+            flipped = {c[0] for c in dev_flaky}
+            ask -= flipped
+            unique = [c for c in unique if c not in flipped]
+            unknown = [c for c in unknown if c[0] not in flipped]
         if ask:
             hits, read, broken, unreadable, since = other_pr_failures(repo, pr, suite, ask, set(mine))
             print(f"    other PRs: {read} failed gha-ci run(s) since {since} read, newest first"
@@ -644,8 +696,14 @@ def gha_triage(repo, pr, head, base, branch, failing):
             return (f"{c[0]}  ({runs}에서도 실패)"
                     + (f"  ** 확정 flaky: PR #{c[2][0]}의 동일 빌드 run {c[2][2]}에서는 통과 **" if c[2] else ""))
 
+        def flips(c):
+            runs = ", ".join(f"{s[:7]} run {x}" for x, s in c[1][:3]) + (f" 외 {len(c[1]) - 3}건" if len(c[1]) > 3 else "")
+            return f"{c[0]}  (develop {runs}에서 실패, 그 사이 {c[2][1][:7]} run {c[2][0]}에서는 통과)"
+
         show("공통 (develop에서도 실패, 이 PR 무관)", common, lambda c: f"{c[0]}  ({note(c[1], c[2])})")
         show("flaky (실행마다 결과가 갈림)", flaky, lambda c: f"{c[0]}  (동일 빌드 run {c[1]}에서 통과)")
+        if dev_flaky:
+            show("develop flaky (develop에서도 간헐 실패, 이 PR 무관)", dev_flaky, flips)
         if elsewhere:
             show("flaky 추정 (다른 PR에서도 실패, 이 PR 무관)", elsewhere, where)
         show("고유 (여기서만 실패)", unique, lambda c: c)
@@ -682,11 +740,14 @@ def gha_triage(repo, pr, head, base, branch, failing):
             print(f"    {len(unsure)}건은 {at}에서도 실패한다: 이 PR 탓이 아니다. 그 뒤 develop의 판정이 아직 없어 최신 develop에서 고쳐졌는지는 모른다.")
         if flaky:
             print(f"    {len(flaky)}건은 동일 빌드에서 통과한 적이 있다: 확정 flaky. PR에 `/run rerun {run}` 코멘트로 다시 돌리면 된다.")
+        if dev_flaky:
+            print(f"    {len(dev_flaky)}건은 같은 nightly batch의 develop run에서도 실패와 통과가 번갈아 나왔다: 이 PR 없이도 가끔 실패하는 케이스다."
+                  + ("" if flaky else f" PR에 `/run rerun {run}` 코멘트로 다시 돌리면 된다."))
         if elsewhere:
             sure = sum(1 for c in elsewhere if c[2])
             print(f"    {len(elsewhere)}건은 다른 PR의 최근 run에서도 실패했다: 이 PR 탓이 아닌 flaky로 보인다"
                   + (f"(그중 {sure}건은 그 PR의 동일 빌드에서 통과도 해 확정 flaky)" if sure else "") + ".")
-            if not flaky:
+            if not flaky and not dev_flaky:
                 print(f"    PR에 `/run rerun {run}` 코멘트로 다시 돌리면 된다.")
             if sure < len(elsewhere):
                 print("    확정이 아닌 건은 다시 돌려도 또 실패하면 이 PR의 변경과 대조할 것.")

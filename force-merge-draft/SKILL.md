@@ -76,6 +76,7 @@ Every CI failure that is not a blocker needs a reason the bot accepts:
 | 공통 | develop 공통 실패 | the develop run ci-check compared against: the develop the run merged, or the nearest older commit with a verdict |
 | 공통, newer develop passes | develop 공통 실패 (그 뒤 develop이 고침) | both develop runs, and the fixing commit when ci-check names one |
 | flaky | flaky | the run of the same build that passed |
+| develop flaky | develop에서도 간헐 실패 | the develop runs ci-check lists that failed it, and the one between them that passed |
 | flaky 추정 | 다른 PR run에서도 같은 실패 | every run ci-check lists |
 | sql_by_cci, same count as develop | develop 공통 실패 | the develop run with the same count |
 
