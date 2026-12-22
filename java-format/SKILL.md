@@ -25,7 +25,7 @@ bash ${CLAUDE_SKILL_DIR}/assets/format.sh --version <ver> <changed|staged|all|FI
 - `all`: every `*.java` under the current directory
 - or one or more file / directory paths
 
-The helper resolves the jar in this order (no hardcoded personal path): `GJF_JAR` (explicit jar path) → `$GJF_DIR/google-java-format-<ver>-all-deps.jar` if `GJF_DIR` is set (point it at your local jar folder, e.g. `export GJF_DIR="$HOME/Driver/google-java-format"`) → the cache `~/.cache/claude-skills/google-java-format/` → otherwise auto-download that version from GitHub releases into the cache. Needs `java` on PATH (and `curl` only if it has to download).
+The helper resolves the jar in this order (no hardcoded personal path): `GJF_JAR` (explicit jar path) → `google-java-format-<ver>-all-deps.jar` in your local jar folder, set with `GJF_DIR` or `GJF_JAR` (e.g. `export GJF_DIR="$HOME/Driver/google-java-format"`) → the cache `~/.cache/claude-skills/google-java-format/` → otherwise auto-download that version from GitHub releases into the cache. Needs `java` on PATH (and `curl` only if it has to download).
 
 ## Step 3: Report
 

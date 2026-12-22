@@ -2,6 +2,7 @@
 # Apply google-java-format (AOSP style, in place) to Java files.
 #   format.sh --version <ver> <changed|staged|all|FILE...>
 # jar resolution: $GJF_JAR -> $GJF_DIR/<name> (if set) -> ~/.cache/<name> -> auto-download from GitHub releases into ~/.cache
+#   ($GJF_JAR may also name the folder that holds the jars)
 set -uo pipefail
 
 VER=""; SCOPE=""; FILES=()
@@ -21,9 +22,10 @@ command -v java >/dev/null 2>&1 || { echo "error: java not found on PATH" >&2; e
 
 name="google-java-format-$VER-all-deps.jar"
 JAR="${GJF_JAR:-}"
-if [ -z "$JAR" ]; then
-  # search $GJF_DIR (your local jar folder, if set) then the cache; no hardcoded personal path
-  for dir in "${GJF_DIR:-}" "$HOME/.cache/claude-skills/google-java-format"; do
+if [ -z "$JAR" ] || [ -d "$JAR" ]; then
+  # search the local jar folders (if set) then the cache; no hardcoded personal path
+  folder="$JAR"; JAR=""
+  for dir in "${GJF_DIR:-}" "$folder" "$HOME/.cache/claude-skills/google-java-format"; do
     [ -n "$dir" ] || continue
     [ -f "$dir/$name" ] && { JAR="$dir/$name"; break; }
   done
